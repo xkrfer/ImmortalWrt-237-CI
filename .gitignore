@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+._*
+
+# 编辑器临时文件
+*.swp
+*.swo
+*~
+
+# 237 构建使用的上游源码和本地编译目录
+/wrt/
+
+# 防止误提交本机私有配置
+/Config/PRIVATE.txt
+/Scripts/PRIVATE.sh

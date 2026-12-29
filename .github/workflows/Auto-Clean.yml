@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 VIKINGYFY
+
+name: Auto-Clean
+
+on:
+  # 北京时间每周日 05:00
+  schedule:
+    - cron: '0 21 * * 6'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '仅预览将保留和删除的 Release 及标签。'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency: clean-firmware-releases
+
+jobs:
+  auto_clean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Keep the latest release per device
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 Scripts/cleanup.py releases ${{ (github.event_name == 'schedule' || inputs.dry_run == false) && '--apply' || '' }}

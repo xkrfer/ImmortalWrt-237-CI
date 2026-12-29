@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: MIT
+name: N60-PRO-237-NIKKI
+
+on:
+  # 北京时间每周二、四、六 05:15（GitHub cron 使用 UTC）
+  schedule:
+    - cron: '15 21 * * 1,3,5'
+  workflow_dispatch:
+    inputs:
+      TEST:
+        description: '仅生成并校验配置，不编译固件。'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: n60-pro-237-nikki-${{github.ref}}
+  cancel-in-progress: false
+
+env:
+  WRT_REPO: https://github.com/padavanonly/immortalwrt-mt798x-mtwifi.git
+  WRT_BRANCH: openwrt-24.10-6.6
+  CCACHE_MAXSIZE: 2G
+  CCACHE_COMPRESS: 'true'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang llvm lld flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3 python3-setuptools python3-pyelftools rsync swig unzip zlib1g-dev file wget curl libelf-dev libzstd-dev dwarves subversion autoconf automake libtool pkgconf cmake cpio ninja-build ccache
+
+      - name: Clone 237 Source
+        run: |
+          git clone --depth 1 --branch "$WRT_BRANCH" "$WRT_REPO" wrt
+          mkdir -p output
+          git -C wrt rev-parse HEAD > output/source-revisions.txt
+          df -h .
+
+      - name: Restore Download and Compiler Caches
+        if: inputs.TEST != true
+        uses: actions/cache@v4
+        with:
+          path: |
+            wrt/dl
+            wrt/.ccache
+          key: n60-pro-237-nikki-v1-${{runner.os}}-${{github.run_id}}-${{github.run_attempt}}
+          restore-keys: n60-pro-237-nikki-v1-${{runner.os}}-
+
+      - name: Update Feeds
+        working-directory: wrt
+        run: |
+          echo 'src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main' >> feeds.conf.default
+          echo 'src-git maofan https://github.com/huladabang/luci-theme-maofan.git;main' >> feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          ./scripts/feeds install -f -p nikki -a
+          ./scripts/feeds install -f -p maofan luci-theme-maofan luci-app-maofan maofan-data maofan-stun
+          for feed in feeds/*; do
+            if [[ -e "$feed/.git" ]]; then
+              printf '%s ' "$feed" >> ../output/source-revisions.txt
+              git -C "$feed" rev-parse HEAD >> ../output/source-revisions.txt
+            fi
+          done
+
+      - name: Configure High Power and Nikki
+        working-directory: wrt
+        run: |
+          python3 ../Scripts/N60-Pro-237.py ../Config/N60-PRO-237-NIKKI.txt
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/99-zz-maofan-theme <<'EOF'
+          #!/bin/sh
+          uci set luci.main.mediaurlbase='/luci-static/maofan'
+          uci commit luci
+          exit 0
+          EOF
+          chmod +x files/etc/uci-defaults/99-zz-maofan-theme
+          make defconfig
+          cp .config ../output/full.config
+          ./scripts/diffconfig.sh > ../output/diff.config
+          python3 ../Scripts/N60-Pro-237.py --check
+
+      - name: Download Sources
+        if: inputs.TEST != true
+        working-directory: wrt
+        run: make download -j8
+
+      - name: Build Firmware
+        if: inputs.TEST != true
+        working-directory: wrt
+        run: |
+          set -o pipefail
+          make -j2 V=s 2>&1 | tee ../build.log
+
+      - name: Collect and Verify Firmware
+        if: inputs.TEST != true
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          import shutil
+          root = Path('wrt/bin/targets/mediatek/filogic')
+          images = list(root.glob('*netcore_n60-pro*squashfs-sysupgrade.bin'))
+          if len(images) != 1:
+              raise SystemExit(f'Expected one N60 Pro sysupgrade.bin, found {len(images)}')
+          manifests = list(root.glob('*.manifest'))
+          if len(manifests) != 1:
+              raise SystemExit('Expected one single-device manifest')
+          packages = {line.split()[0] for line in manifests[0].read_text().splitlines() if line.strip()}
+          required = {'nikki', 'luci-app-nikki', 'mihomo-meta', 'kmod-mt_wifi',
+                      'luci-theme-maofan', 'luci-app-maofan', 'maofan-data', 'maofan-stun', 'nlbwmon'}
+          forbidden = {'luci-app-store', 'luci-app-quickstart', 'dockerd', 'luci-app-dockerman',
+                       'luci-app-openclash', 'luci-app-passwall', 'luci-app-passwall2',
+                       'luci-app-homeproxy', 'kmod-mt7915e'}
+          if required - packages or forbidden & packages:
+              raise SystemExit(f'Manifest mismatch: missing={required-packages}, unexpected={forbidden&packages}')
+          image = images[0]
+          # Conservative guard, not a substitute for checking the actual UBI layout.
+          if image.stat().st_size > 96 * 1024 * 1024:
+              raise SystemExit('Image exceeds conservative 96MiB budget for 128MB NAND')
+          destination = Path('output/netcore-n60-pro-237-nikki-squashfs-sysupgrade.bin')
+          shutil.copy2(image, destination)
+          shutil.copy2(manifests[0], 'output/firmware.manifest')
+          Path('output/SHA256SUMS').write_text(f'{hashlib.sha256(destination.read_bytes()).hexdigest()}  {destination.name}\n')
+          PY
+
+      - name: Upload Firmware or Test Configuration
+        uses: actions/upload-artifact@v4
+        with:
+          name: N60-PRO-237-NIKKI-${{inputs.TEST && 'config' || 'firmware'}}-${{github.run_number}}
+          path: output/
+          if-no-files-found: error
+
+      - name: Publish Release
+        if: inputs.TEST != true
+        env:
+          GH_TOKEN: ${{secrets.GITHUB_TOKEN}}
+          GH_REPO: ${{github.repository}}
+        run: |
+          TAG="N60-PRO-237-NIKKI-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cat > release-notes.md <<EOF
+          磊科 N60 Pro 原版（512MB RAM / 128MB NAND）：237 高功率无线配置 + Nikki，不含 iStore。
+
+          包含固件、SHA256 校验和、软件包 manifest、最终配置和源码提交记录。
+          编译与产物检查已通过；尚未实机验证，刷写前须核对 U-Boot 和分区布局。
+
+          构建记录：https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+          gh release create "$TAG" output/* --target "$GITHUB_SHA" \
+            --title "$TAG" --notes-file release-notes.md --latest=false
+
+      - name: Upload Failure Diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: N60-PRO-237-NIKKI-diagnostics-${{github.run_number}}
+          path: |
+            build.log
+            output/
+            wrt/logs/
+          if-no-files-found: ignore
